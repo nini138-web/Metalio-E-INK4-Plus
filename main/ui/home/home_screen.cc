@@ -36,7 +36,8 @@
 #include "ui/common/drawing/ui_theme.h"
 #include "ui/common/runtime/screen_common_nav.h"
 #include "ui/common/runtime/lvgl/ui_dispatch.h"
-
+#include "ui/home/custom_home_screen.h"
+static std::unique_ptr<CustomHomeScreen> s_custom_home;
 uint8_t Home_gray_dither_l8[kDitherW * kDitherH];
 lv_image_dsc_t Home_gray_dither_img;
 bool Home_gray_dither_ready = false;
@@ -508,6 +509,7 @@ void Home_OnHomeDeleted(lv_event_t* e) {
         return;
     }
     HomeHero_Teardown();
+    s_custom_home.reset();
     HomePixel_Stop();
     Home_scr = nullptr;
     Home_apps = nullptr;
@@ -761,30 +763,20 @@ static lv_obj_t* CreateHomeScreen(bool apps) {
         return scr;
     }
 
-    // 上半：时分 + 日期天气（历史经典待机上半区；不含待办）
-    auto* hero = HomeHero_Mount(scr, status.height);
-    HomeHero_Start();
+    HomeHero_Teardown();
+    Home_apps = nullptr;
+    Home_page_lbl = nullptr;
 
-    Home_apps = lv_obj_create(scr);
-    lv_obj_remove_style_all(Home_apps);
-    Home_PlaceClassicApps(hero);
-    lv_obj_set_style_bg_color(Home_apps, UiColorBackground(), 0);
-    lv_obj_set_style_bg_opa(Home_apps, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_top(Home_apps, HOME_APPS_PAD_TOP, 0);
-    lv_obj_set_style_pad_bottom(Home_apps, HOME_APPS_PAD_BOT, 0);
-    lv_obj_set_style_pad_left(Home_apps, HOME_APP_CARD_MARGIN_H, 0);
-    lv_obj_set_style_pad_right(Home_apps, HOME_APP_CARD_MARGIN_H, 0);
-    lv_obj_set_style_pad_column(Home_apps, HOME_APP_CARD_GAP_COL, 0);
-    lv_obj_set_style_pad_row(Home_apps, HOME_APP_CARD_GAP_ROW, 0);
-    lv_obj_set_flex_flow(Home_apps, LV_FLEX_FLOW_ROW_WRAP);
-    lv_obj_set_flex_align(Home_apps, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
-    lv_obj_clear_flag(Home_apps, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(Home_apps, LV_OBJ_FLAG_CLICKABLE);
+    CustomHomeCallbacks cbs;
+    cbs.on_continue_reading = []() { lv_async_call([](void*) { UiOpenApp(UiAppId::Book); }, nullptr); };
+    cbs.on_nav_settings     = []() { lv_async_call([](void*) { UiOpenApp(UiAppId::Settings); }, nullptr); };
+    cbs.on_nav_ai           = []() { lv_async_call([](void*) { ConversationPresentation::RequestOpen(); }, nullptr); };
+    cbs.on_nav_reader       = []() { lv_async_call([](void*) { UiOpenApp(UiAppId::Book); }, nullptr); };
+    cbs.on_nav_wallpaper    = []() { lv_async_call([](void*) { UiOpenApp(UiAppId::Wallpaper); }, nullptr); };
+    cbs.on_nav_transfer     = []() { lv_async_call([](void*) { UiOpenApp(UiAppId::Cloud); }, nullptr); };
 
-    Home_CreatePageIndicator(scr);
-
-    Home_FillAppsPage();
-
+    s_custom_home = std::make_unique<CustomHomeScreen>();
+    s_custom_home->Create(scr, status.height, cbs);
     lv_obj_add_event_cb(scr, Home_OnHomeDeleted, LV_EVENT_DELETE, nullptr);
     ScreenSetIsHome(true);
     VkKey_AttachScreen(scr, kScreenId,
