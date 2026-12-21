@@ -5,15 +5,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install ESP-IDF v6.1
-        run: |
-          sudo apt-get update && sudo apt-get install -y git wget flex bison gperf python3 python3-pip python3-venv cmake ninja-build ccache libffi-dev libssl-dev dfu-util libusb-1.0-0
-          git clone -b v6.1 --depth 1 --recursive https://github.com ~/esp-idf
-          ~/esp-idf/install.sh esp32s31
+      - name: Setup ESP-IDF v6.1
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v6.1
+          target: esp32s31
       - name: Build 470 Firmware
-        run: |
-          . ~/esp-idf/export.sh
-          python tools/firmware/build_board.py 470
+        run: python tools/firmware/build_board.py 470
       - name: Upload Bin
         uses: actions/upload-artifact@v4
         with:
