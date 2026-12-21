@@ -17,7 +17,7 @@ jobs:
           assert old in s, "Target line not found!"
           open(p, "w").write(s.replace(old, new))
           '
-          sed -i 's/lcd\.hal\.dev/0/g' main/boards/common/display/epdiy/output_lcd/lcd_driver.c
+          perl -0777 -i -pe 's/(lcd_ll_\w+\s*\(\s*)lcd\.hal\.dev/${1}0/g' main/boards/common/display/epdiy/output_lcd/lcd_driver.c
           sed -i '/^cpp\r\?$/d' main/ui/home/custom_home_screen.cc main/ui/home/custom_home_screen.h main/ui/home/home_screen.cc
           sed -i 's/%u分鐘/%lu分鐘/g' main/ui/home/custom_home_screen.cc
       - name: Build 470 Firmware
