@@ -1,37 +1,24 @@
-name: Build Firmware
+name: Build Safe UI Firmware
 on: [workflow_dispatch]
 jobs:
   build:
     runs-on: ubuntu-latest
-    container: espressif/idf:release-v6.1
+    container: espressif/idf:v6.1
     steps:
       - uses: actions/checkout@v4
-      - name: Apply IDF v6.1 Patches
+      - name: Prepare Safe UI
         run: |
           for p in patches/*.patch; do [ -f "$p" ] && git apply "$p" || true; done
-          python3 -c '
-          p = "components/78__uart-uhci/src/uart_uhci.cc"
-          s = open(p).read()
-          old = "gdma_get_alignment_constraints(rx_dma_chan_, &rx_int_mem_align_, &rx_ext_mem_align_);"
-          new = "gdma_channel_alignment_info_t info{}; gdma_get_channel_alignment_constraints(rx_dma_chan_, &info); rx_int_mem_align_ = info.int_mem_alignment; rx_ext_mem_align_ = info.int_mem_alignment;"
-          assert old in s, "Target line not found!"
-          open(p, "w").write(s.replace(old, new))
-          '
-          perl -0777 -i -pe 's/(lcd_ll_\w+\s*\(\s*)lcd\.hal\.dev/${1}0/g' main/boards/common/display/epdiy/output_lcd/lcd_driver.c
           sed -i '/^cpp\r\?$/d' main/ui/home/custom_home_screen.cc main/ui/home/custom_home_screen.h main/ui/home/home_screen.cc
           sed -i 's/LV_SYMBOL_APPS/LV_SYMBOL_LIST/g' main/ui/home/custom_home_screen.cc
           sed -i 's/lv_obj_set_long_mode/lv_label_set_long_mode/g' main/ui/home/custom_home_screen.cc
-      - name: Build and Merge 470 Firmware
+      - name: Build 470 App Only
         run: |
           . $IDF_PATH/export.sh
           pip install qoi-conv pillow
           python3 tools/firmware/build_board.py 470
-          bash tools/firmware/merge_firmware.sh 470 || true
-      - name: Upload Merged Firmware
+      - name: Upload Safe App Bin
         uses: actions/upload-artifact@v4
         with:
-          name: Metalio-E-Ink4-Plus-FullFirmware
-          path: |
-            metalio-e-ink4-plus*.bin
-            build/470/metalio-e-ink4-plus*.bin
-            build/470/Metalio-E-Ink4-Plus.bin
+          name: Metalio-Safe-Custom-UI
+          path: build/470/Metalio-E-Ink4-Plus.bin
