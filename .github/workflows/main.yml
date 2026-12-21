@@ -3,11 +3,17 @@ on: [workflow_dispatch]
 jobs:
   build:
     runs-on: ubuntu-latest
-    container: espressif/idf:v6.1
     steps:
       - uses: actions/checkout@v4
+      - name: Install ESP-IDF v6.1
+        run: |
+          sudo apt-get update && sudo apt-get install -y git wget flex bison gperf python3 python3-pip python3-venv cmake ninja-build ccache libffi-dev libssl-dev dfu-util libusb-1.0-0
+          git clone -b v6.1 --depth 1 --recursive https://github.com ~/esp-idf
+          ~/esp-idf/install.sh esp32s31
       - name: Build 470 Firmware
-        run: python tools/firmware/build_board.py 470
+        run: |
+          . ~/esp-idf/export.sh
+          python tools/firmware/build_board.py 470
       - name: Upload Bin
         uses: actions/upload-artifact@v4
         with:
