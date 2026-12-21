@@ -6,9 +6,16 @@ jobs:
     container: espressif/idf:release-v6.1
     steps:
       - uses: actions/checkout@v4
-      - name: Fix IDF v6.1 Compatibility
+      - name: Apply IDF v6.1 Patches
         run: |
-          sed -i 's/gdma_get_alignment_constraints/gdma_get_channel_alignment_constraints/g' components/78__uart-uhci/src/uart_uhci.cc
+          for p in patches/*.patch; do [ -f "$p" ] && git apply "$p" || true; done
+          python3 -c '
+          p = "components/78__uart-uhci/src/uart_uhci.cc"
+          s = open(p).read()
+          old = "gdma_get_channel_alignment_constraints(rx_dma_chan_, &rx_int_mem_align_, &rx_ext_mem_align_);"
+          new = "gdma_channel_alignment_info_t info{}; gdma_get_channel_alignment_constraints(rx_dma_chan_, &info); rx_int_mem_align_ = info.int_mem_alignment; rx_ext_mem_align_ = info.ext_mem_alignment;"
+          open(p, "w").write(s.replace(old, new))
+          '
       - name: Build 470 Firmware
         run: |
           . $IDF_PATH/export.sh
