@@ -17,6 +17,7 @@ jobs:
           assert old in s, "Target line not found!"
           open(p, "w").write(s.replace(old, new))
           '
+          find components -type f \( -name "*.c" -o -name "*.cpp" -o -name "*.cc" \) -exec sed -i 's/lcd_ll_set_group_clock_coeff(lcd\.hal\.dev,/lcd_ll_set_group_clock_coeff(0,/g' {} +
           sed -i '/^cpp\r\?$/d' main/ui/home/custom_home_screen.cc main/ui/home/custom_home_screen.h main/ui/home/home_screen.cc
           sed -i 's/%u分鐘/%lu分鐘/g' main/ui/home/custom_home_screen.cc
       - name: Build 470 Firmware
