@@ -11,6 +11,10 @@ jobs:
           esp_idf_version: v6.1
           target: esp32s31
           build_command: python tools/firmware/build_board.py 470
+      - name: Show Error Log
+        if: failure()
+        run: |
+          find build -name "*stderr*" -exec cat {} +
       - name: Upload Bin
         uses: actions/upload-artifact@v4
         with:
