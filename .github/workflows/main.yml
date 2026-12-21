@@ -6,6 +6,9 @@ jobs:
     container: espressif/idf:release-v6.1
     steps:
       - uses: actions/checkout@v4
+      - name: Fix IDF v6.1 Compatibility
+        run: |
+          sed -i 's/gdma_get_alignment_constraints/gdma_get_channel_alignment_constraints/g' components/78__uart-uhci/src/uart_uhci.cc
       - name: Build 470 Firmware
         run: |
           . $IDF_PATH/export.sh
