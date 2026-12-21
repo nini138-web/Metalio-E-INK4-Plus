@@ -3,18 +3,11 @@ on: [workflow_dispatch]
 jobs:
   build:
     runs-on: ubuntu-latest
+    container: espressif/idf:release-v6.1
     steps:
       - uses: actions/checkout@v4
-      - name: Setup and Build ESP-IDF v6.1
-        uses: espressif/esp-idf-ci-action@v1
-        with:
-          esp_idf_version: v6.1
-          target: esp32s31
-          build_command: python tools/firmware/build_board.py 470
-      - name: Show Error Log
-        if: failure()
-        run: |
-          find build -name "*stderr*" -exec cat {} +
+      - name: Build 470 Firmware
+        run: python3 tools/firmware/build_board.py 470
       - name: Upload Bin
         uses: actions/upload-artifact@v4
         with:
