@@ -1,0 +1,1202 @@
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include "sdkconfig.h"
+#include "sysmgmt/storage/user_config.h"
+#include "sysmgmt/tasks/task_executor.h"
+#include "business/conversation/conversation_presentation.h"
+#include "ui/home/pixel/home_pixel.h"
+#include "ui/home/reading/home_reading.h"
+#include "ui/home/reading/reading_apps.h"
+#include "ui/home/reading/reading_nav.h"
+#include "assets/lang_config.h"
+#include "boards/common/storage/SdCardManager.hpp"
+#include "boards/common/storage/sd_access.h"
+#include "business/app_store/app_store.h"
+#include "business/app_store/app_store_icons.h"
+#include "ui/home/home_apps_slash.h"
+#include "ui/home/home_screen_priv.h"
+#include "ui/home/home_screen_ui.h"
+#include "infra/storage/settings.h"
+#include "ui/common/drawing/adapter/epd_refresh.h"
+#include "ui/common/drawing/font/ui_fonts.h"
+#include "ui/common/widgets/screen_text.h"
+#include "ui/common/runtime/haptic_feedback.h"
+#include "ui/common/drawing/rendering/home_icon_source.h"
+#include "ui/apps/app_store/app_store_screen.h"
+#include "ui/home/home_hero.h"
+#include "ui/common/widgets/screen_common.h"
+#include "ui/common/runtime/input/vk_key_handler.h"
+#include "ui/common/runtime/input/vk_page_repeat.h"
+#include "ui/common/drawing/ui_theme.h"
+#include "ui/common/runtime/screen_common_nav.h"
+#include "ui/common/runtime/lvgl/ui_dispatch.h"
+#include "ui/home/custom_home_screen.h"
+static std::unique_ptr<CustomHomeScreen> s_custom_home;
+uint8_t Home_gray_dither_l8[kDitherW * kDitherH];
+lv_image_dsc_t Home_gray_dither_img;
+bool Home_gray_dither_ready = false;
+
+void Home_OnAppNameDraw(lv_event_t* e) {
+    lv_obj_t* name = static_cast<lv_obj_t*>(lv_event_get_target(e));
+    lv_draw_label_dsc_t dsc;
+    lv_draw_label_dsc_init(&dsc);
+    lv_obj_init_draw_label_dsc(name, LV_PART_MAIN, &dsc);
+    dsc.text = lv_label_get_text(name);
+    dsc.opa = LV_OPA_50;
+    dsc.ofs_x = 1;
+    lv_area_t area;
+    lv_obj_get_content_coords(name, &area);
+    lv_draw_label(lv_event_get_layer(e), &dsc, &area);
+}
+
+static constexpr UiAppId kBuiltinApps[] = {
+    UiAppId::Checklist, UiAppId::Assistant, UiAppId::Book, UiAppId::Wallpaper, UiAppId::Cloud, UiAppId::Settings,
+    #if !CONFIG_PRODUCT_GLOBAL
+    UiAppId::WorkBuddy,
+    #endif
+};
+
+static constexpr UiAppId kBuiltinSlashApps[] = {
+    UiAppId::Book, UiAppId::Wallpaper, UiAppId::Assistant, UiAppId::Checklist, UiAppId::Cloud, UiAppId::Settings,
+    #if !CONFIG_PRODUCT_GLOBAL
+    UiAppId::WorkBuddy,
+    #endif
+};
+
+static AppEntry BuiltinApp(UiAppId id) {
+    const auto info = UiGetAppInfo(id);
+    AppEntry entry{};
+    entry.icon_path = info.icon_path;
+    entry.builtin_id = id;
+    return entry;
+}
+
+// 根据当前主题分页，新增应用排在内置应用之后。
+std::vector<AppEntry> kApps;
+std::vector<AppEntry> kSlashApps;
+int kTotalApps = 0;
+int kSlashAppCount = 0;
+static std::vector<AppStoreItem> s_home_installed;
+static uint32_t s_home_loaded_change_count = 0; // 首页加载列表时的变更次数，零表示尚未加载
+static uint32_t s_home_scan_change_count = 0; // 后台扫描开始时的列表变更次数
+static uint32_t s_home_failed_scan_change_count = 0; // 本页扫描失败时的变更次数，列表再次变化或重新进页后可重试
+static std::shared_ptr<AppStoreResult> s_home_scan; // 跨离页保留结果，后台不借用页面
+
+const char* Home_AppLabel(const AppEntry& entry) {
+    if (entry.builtin_id != UiAppId::None) {
+        return UiGetAppInfo(entry.builtin_id).name;
+    }
+    return std::strcmp(LangCurrent(), "zh-CN") == 0 ? entry.installed_name.c_str() : entry.installed_name_en.c_str();
+}
+
+static const void* Home_AppIcon(const AppEntry& entry, const char* fallback) {
+    if (entry.builtin_id == UiAppId::Store) {
+        return AppStoreIconsSource("app-store");
+    }
+    if (!entry.installed_id.empty()) {
+        for (const auto& item : s_home_installed) {
+            if (item.app_id == entry.installed_id) {
+                return AppStoreIconsSource(item);
+            }
+        }
+        return AppStoreIconsSource(nullptr);
+    }
+    return HomeIconSource(fallback ? fallback : entry.icon_path);
+}
+
+void Home_SetAppIcon(lv_obj_t* image, const AppEntry& entry, int edge, const char* fallback) {
+    if (!entry.installed_id.empty() || entry.builtin_id == UiAppId::Store ||
+        !HomeIconSetFullSource(image, fallback ? fallback : entry.icon_path)) {
+        AppStoreIconsSetSource(image, Home_AppIcon(entry, fallback), edge);
+    }
+    lv_obj_set_size(image, edge, edge);
+    lv_image_header_t header{};
+    const void* source = lv_image_get_src(image);
+    const lv_result_t info_result = source ? lv_image_decoder_get_info(source, &header) : LV_RESULT_INVALID;
+    const bool valid_size = info_result == LV_RESULT_OK && header.w > 0 && header.h > 0;
+    if (!valid_size) {
+        ESP_LOGW(TAG, "operation=app_icon stage=read_header result=fit_fallback code=%d width=%u height=%u",
+                 static_cast<int>(info_result), static_cast<unsigned>(header.w), static_cast<unsigned>(header.h));
+    }
+    const bool native_size = valid_size && header.w <= edge && header.h <= edge;
+    const bool enlarge_files = valid_size && entry.builtin_id == UiAppId::Files && fallback == nullptr;
+    // 空间足够时保留原像素，避免轻微放大后二值化造成边缘凸点。
+    lv_image_set_inner_align(image, native_size || enlarge_files ? LV_IMAGE_ALIGN_CENTER : LV_IMAGE_ALIGN_CONTAIN);
+    if (enlarge_files) {
+        // 文件夹图标的透明留白足够让轮廓放大 10%，仍能放进原图标区域。
+        const int source_edge = std::max(header.w, header.h);
+        const int fitted_edge = std::min(edge, source_edge);
+        lv_image_set_scale(image, 11 * fitted_edge * LV_SCALE_NONE / (10 * source_edge));
+    }
+    lv_image_set_antialias(image, !native_size || enlarge_files);
+    lv_obj_clear_flag(image, LV_OBJ_FLAG_CLICKABLE);
+}
+
+static void Home_RefreshInstalledApps(std::vector<AppStoreItem> items) {
+    kApps.clear();
+    kSlashApps.clear();
+    if (UiThemeIsReading()) {
+        for (const auto id : {UiAppId::Wallpaper, UiAppId::Assistant, UiAppId::Cloud, UiAppId::Checklist,
+                              #if !CONFIG_PRODUCT_GLOBAL
+                              UiAppId::WorkBuddy,
+                              #endif
+                              UiAppId::Files, UiAppId::Store}) {
+            kApps.push_back(BuiltinApp(id));
+        }
+    } else {
+        for (const auto id : kBuiltinApps) {
+            kApps.push_back(BuiltinApp(id));
+        }
+        for (const auto id : kBuiltinSlashApps) {
+            kSlashApps.push_back(BuiltinApp(id));
+        }
+    }
+    #if BOARD_HAS_CELLULAR_VOICE && !CONFIG_PRODUCT_GLOBAL
+    for (const auto id : {UiAppId::Phone, UiAppId::Sms}) {
+        if (UiGetAppInfo(id).name != nullptr) {
+            kApps.push_back(BuiltinApp(id));
+            if (!UiThemeIsReading()) {
+                kSlashApps.push_back(BuiltinApp(id));
+            }
+        }
+    }
+    #endif
+    if (!UiThemeIsReading()) {
+        kApps.push_back(BuiltinApp(UiAppId::Store));
+        kSlashApps.push_back(BuiltinApp(UiAppId::Store));
+        kApps.push_back(BuiltinApp(UiAppId::Files));
+        kSlashApps.push_back(BuiltinApp(UiAppId::Files));
+    }
+    s_home_installed = std::move(items);
+    for (const auto& item : s_home_installed) {
+        const AppEntry entry = {"A:ic_app_home_task.spng", nullptr, item.app_id, item.name, item.name_en};
+        kApps.push_back(entry);
+        if (!UiThemeIsReading()) {
+            kSlashApps.push_back(entry);
+        }
+    }
+    kTotalApps = static_cast<int>(kApps.size());
+    kSlashAppCount = static_cast<int>(kSlashApps.size());
+}
+
+static bool Home_TryApplyStorageApps(std::vector<AppStoreItem>&& items);
+
+static void Home_DeleteInstalledAppsTimer(lv_event_t* event) {
+    lv_timer_delete(static_cast<lv_timer_t*>(lv_event_get_user_data(event)));
+}
+
+static void Home_PollInstalledApps(lv_timer_t* timer) {
+    if (lv_timer_get_user_data(timer) != Home_scr || Home_scr != lv_screen_active()) {
+        return;
+    }
+    const auto change_count = AppStoreInstalledAppsChangeCount();
+    if (s_home_loaded_change_count == change_count || s_home_failed_scan_change_count == change_count) {
+        return;
+    }
+    // 换卡或卸载后先撤下旧入口，即使新扫描无法开始。
+    if (!s_home_installed.empty() && !Home_TryApplyStorageApps({})) {
+        return;
+    }
+    if (!SdCardManager::GetInstance().IsMounted()) {
+        return;
+    }
+    if (!s_home_scan) {
+        if (AppStoreBusy() || SdAccessStatus()) {
+            return;
+        }
+        s_home_scan_change_count = change_count;
+        s_home_scan = AppStoreSubmit(AppStoreOperation::Scan, {}, {}, {});
+        if (!s_home_scan) {
+            s_home_failed_scan_change_count = change_count;
+            ESP_LOGE(TAG, "app list submit failed");
+        }
+        return;
+    }
+    if (!s_home_scan->done.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (s_home_scan_change_count != change_count) {
+        s_home_scan.reset();
+        return;
+    }
+    if (!s_home_scan->scanned) {
+        s_home_failed_scan_change_count = change_count;
+        s_home_scan.reset();
+        return;
+    }
+    if (!Home_TryApplyStorageApps(std::move(s_home_scan->installed))) {
+        return;
+    }
+    s_home_loaded_change_count = change_count;
+    s_home_scan.reset();
+}
+
+static void Home_StartInstalledAppsTimer(lv_obj_t* screen) {
+    s_home_failed_scan_change_count = 0;
+    auto* timer = lv_timer_create(Home_PollInstalledApps, 500, screen);
+    if (!timer) {
+        ESP_LOGE(TAG, "app list timer failed");
+        return;
+    }
+    lv_obj_add_event_cb(screen, Home_DeleteInstalledAppsTimer, LV_EVENT_DELETE, timer);
+    // 立刻尝试提交扫描，避免首屏只显示内置应用后再补安装应用
+    lv_timer_ready(timer);
+}
+
+lv_obj_t* Home_apps = nullptr;
+lv_obj_t* Home_page_lbl = nullptr;
+lv_obj_t* Home_scr = nullptr;
+int Home_page = 0;  // 普通返回保留页码，Home 操作返回第一页
+bool Home_slash_layout = false;
+lv_coord_t Home_slash_apps_h = 0;
+
+int Home_PageCount() {
+    if (UiThemeIsReading()) {
+        return (kTotalApps + kReadingAppsPerPage - 1) / kReadingAppsPerPage;
+    }
+    return (kTotalApps + kAppsPerPage - 1) / kAppsPerPage;
+}
+
+void Home_FillAppsPage() {
+    if (UiThemeIsReading()) {
+        if (Home_apps) {
+            HomeReadingFillApps();
+            Home_UpdatePageIndicator();
+        }
+        return;
+    }
+    if (HomeScreen::LoadCardStyle() == kHomeStylePixel) {
+        HomePixel_FillAppsPage();
+        Home_UpdatePageIndicator();
+        return;
+    }
+    if (Home_apps == nullptr) {
+        return;
+    }
+    if (Home_slash_layout) {
+        Home_FillSlashAppsPage();
+        Home_UpdatePageIndicator();
+        return;
+    }
+    const int pages = Home_PageCount();
+    if (pages < 1) {
+        return;
+    }
+    if (Home_page < 0) {
+        Home_page = 0;
+    }
+    if (Home_page >= pages) {
+        Home_page = pages - 1;
+    }
+
+    lv_obj_clean(Home_apps);
+    const int card_style = HomeScreen::LoadCardStyle();
+    const int start = Home_page * kAppsPerPage;
+    int end = start + kAppsPerPage;
+    if (end > kTotalApps) {
+        end = kTotalApps;
+    }
+    for (int i = start; i < end; ++i) {
+        Home_CreateAppCell(Home_apps, kApps[i], card_style);
+    }
+
+    Home_UpdatePageIndicator();
+    ESP_LOGI(TAG, "home page %d/%d apps %d..%d of %d", Home_page + 1, pages, start, end - 1, kTotalApps);
+}
+
+static void Home_PlaceClassicApps(lv_obj_t* hero) {
+    const int pages = Home_PageCount();
+    const int indicator_h = pages > 1 ? HOME_PAGE_INDICATOR_H : 0;
+    const lv_coord_t desired_apps_h =
+        HOME_APPS_PAD_TOP + HOME_APPS_VISIBLE_ROWS * HOME_APP_CARD_H +
+        (HOME_APPS_VISIBLE_ROWS > 1 ? (HOME_APPS_VISIBLE_ROWS - 1) * HOME_APP_CARD_GAP_ROW : 0) + HOME_APPS_PAD_BOT;
+    lv_obj_update_layout(hero);
+    const int hero_bottom = lv_obj_get_y(hero) + lv_obj_get_height(hero);
+    const int available = std::max<int>(1, LV_VER_RES - indicator_h - hero_bottom);
+    const lv_coord_t apps_content_h = std::min<int>(desired_apps_h, available);
+    const lv_coord_t apps_bottom_inset = indicator_h + std::max<int>(0, available - apps_content_h) / 2;
+    lv_obj_set_size(Home_apps, LV_HOR_RES, apps_content_h);
+    lv_obj_align(Home_apps, LV_ALIGN_BOTTOM_MID, 0, -apps_bottom_inset);
+}
+
+void Home_UpdatePageIndicator() {
+    if (!Home_page_lbl) {
+        return;
+    }
+    lv_obj_clean(Home_page_lbl);
+    const int pages = Home_PageCount();
+    for (int i = 0; i < pages; ++i) {
+        auto* target = lv_obj_create(Home_page_lbl);
+        lv_obj_remove_style_all(target);
+        lv_obj_set_size(target, UiSx(20), UiSy(30));
+        lv_obj_clear_flag(target, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(target, LV_OBJ_FLAG_SCROLLABLE);
+        auto* dot = lv_obj_create(target);
+        lv_obj_remove_style_all(dot);
+        const int size = UiSx(i == Home_page ? 11 : 6);
+        lv_obj_set_size(dot, size, size);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_bg_color(dot, UiColorForeground(), 0);
+        lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+        lv_obj_clear_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(dot, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_center(dot);
+    }
+}
+
+static void Home_CreatePageIndicator(lv_obj_t* screen) {
+    if (Home_PageCount() <= 1) {
+        Home_page_lbl = nullptr;
+        return;
+    }
+    Home_page_lbl = lv_obj_create(screen);
+    lv_obj_remove_style_all(Home_page_lbl);
+    lv_obj_set_size(Home_page_lbl, Home_PageCount() * UiSx(20), UiSy(30));
+    lv_obj_set_flex_flow(Home_page_lbl, LV_FLEX_FLOW_ROW);
+    lv_obj_clear_flag(Home_page_lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(Home_page_lbl, LV_OBJ_FLAG_SCROLLABLE);
+    const int bottom = UiSy(8) + (UiThemeIsReading() ? kReadingNavigationHeight : 0);
+    lv_obj_align(Home_page_lbl, LV_ALIGN_BOTTOM_MID, 0, -bottom);
+    Home_UpdatePageIndicator();
+}
+
+static bool Home_TryApplyStorageApps(std::vector<AppStoreItem>&& items) {
+    if (!EpdTryBeginUiRender()) {
+        return false;
+    }
+    struct HomeScreenUiRenderGuard {
+        ~HomeScreenUiRenderGuard() { EpdEndUiRender(); }
+    } guard;
+    const int old_pages = Home_PageCount();
+    Home_RefreshInstalledApps(std::move(items));
+    const int pages = Home_PageCount();
+    if (Home_page < 0 || Home_page >= pages) {
+        Home_page = 0;
+    }
+    if (old_pages != pages && Home_scr && (!UiThemeIsReading() || Home_apps)) {
+        if (Home_page_lbl) {
+            lv_obj_delete(Home_page_lbl);
+        }
+        Home_CreatePageIndicator(Home_scr);
+        if (Home_apps && !Home_slash_layout && !UiThemeIsReading() && HomeScreen::LoadCardStyle() != kHomeStylePixel) {
+            lv_obj_t* hero = nullptr;
+            lv_obj_t* parent = lv_obj_get_parent(Home_apps);
+            const uint32_t count = lv_obj_get_child_count(parent);
+            for (uint32_t i = 0; i < count; ++i) {
+                lv_obj_t* child = lv_obj_get_child(parent, i);
+                if (child == Home_apps) {
+                    break;
+                }
+                hero = child;
+            }
+            if (hero != nullptr) {
+                Home_PlaceClassicApps(hero);
+            }
+        }
+    }
+    // 只更新当前首页的应用区，不重新进入首页，也不请求切页推白。
+    Home_FillAppsPage();
+    ESP_LOGI(TAG, "app list ready count=%u", static_cast<unsigned>(s_home_installed.size()));
+    return true;
+}
+
+ScreenPaintCoalesce s_home_paint{};
+
+void Home_RequestFillAppsPage() {
+    if (s_home_paint.paint == nullptr) {
+        s_home_paint.paint = []() {
+            if (Home_scr != lv_screen_active() || (UiThemeIsReading() && !Home_apps)) {
+                return;
+            }
+            EpdRequestScreenChange();
+            Home_FillAppsPage();
+        };
+    }
+    ScreenPaintCoalesceRequest(&s_home_paint);
+}
+
+bool HomeScreen::GoToFirstPage() {
+    const auto go = [](void*) {
+        const bool changed = Home_page != 0;
+        Home_page = 0;
+        if (ScreenIsHome()) {
+            if (changed) {
+                Home_RequestFillAppsPage();
+            }
+        } else {
+            ScreenRequestHome();
+        }
+    };
+    if (ScreenLvAsyncUrgent(go) || ScreenLvAsync(go)) {
+        return true;
+    }
+    ESP_LOGW(TAG, "first home page navigation could not be queued");
+    return false;
+}
+
+bool HomePageRepeatStep(int page_delta) {
+    if (UiThemeIsReading() && !Home_apps) {
+        return false;
+    }
+    const int pages = Home_PageCount();
+    if (pages <= 1 || page_delta == 0) {
+        return false;
+    }
+    // 长按连翻只取方向。阅读主题的应用页在边界停止，其他主题的首页沿用循环翻页。
+    const int next = Home_page + (page_delta > 0 ? 1 : -1);
+    if (UiThemeIsReading() && (next < 0 || next >= pages)) {
+        return false;
+    }
+    Home_page = (next + pages) % pages;
+    Home_RequestFillAppsPage();
+    return true;
+}
+
+bool Home_OnVkKey(const char* key) {
+    if (key == nullptr) {
+        return false;
+    }
+    if (std::strcmp(key, "vk_home") == 0) {
+        if (UiThemeIsReading()) {
+            return false;
+        }
+        HomeScreen::GoToFirstPage();
+        return true;
+    }
+    if (std::strcmp(key, "vk_prev") == 0) {
+        // 组合键在应用第一页交给公共返回逻辑，纯翻页由 Home_OnPageKey 消费。
+        return HomePageRepeatStep(-1) || !UiThemeIsReading();
+    }
+    if (std::strcmp(key, "vk_next") == 0) {
+        HomePageRepeatStep(1);
+        return true;
+    }
+    return false;
+}
+
+static bool Home_OnPageKey(const char* key, bool long_press) {
+    if (long_press) {
+        VkPageRepeatTryStart(key, HomePageRepeatStep);
+    } else {
+        HomePageRepeatStep(std::strcmp(key, "vk_next") == 0 ? 1 : -1);
+    }
+    return true;
+}
+
+bool Home_OnVkKeyLongPress(const char* key) {
+    if (key && std::strcmp(key, "vk_home") == 0) {
+        return Home_OnVkKey(key);
+    }
+    return VkPageRepeatTryStart(key, HomePageRepeatStep);
+}
+
+// BOOT 长按快捷进百问（仍按住则 hold-through 聆听）；短按进待机改走电源键
+bool Home_OnBootLongPress() {
+    ESP_LOGI(TAG, "boot long -> assistant (hold-through PTT if still pressed)");
+    ConversationPresentation::RequestOpen();
+    return true;
+}
+
+void Home_OnHomeDeleted(lv_event_t* e) {
+    // ScreenLoadReplace 会 async 删旧屏；勿清掉新首页的指针
+    if (lv_event_get_target(e) != Home_scr) {
+        return;
+    }
+    HomeHero_Teardown();
+    s_custom_home.reset();
+    HomePixel_Stop();
+    Home_scr = nullptr;
+    Home_apps = nullptr;
+    Home_page_lbl = nullptr;
+    Home_slash_layout = false;
+    Home_slash_apps_h = 0;
+}
+
+void Home_LaunchAppAsync(void* user_data) {
+    std::unique_ptr<AppEntry> entry(static_cast<AppEntry*>(user_data));
+    if (entry == nullptr || (entry->create == nullptr && entry->installed_id.empty() && entry->builtin_id == UiAppId::None)) {
+        return;
+    }
+    if (!entry->installed_id.empty() && s_home_loaded_change_count != AppStoreInstalledAppsChangeCount()) {
+        return;
+    }
+    ESP_LOGI(TAG, "operation=launch builtin=%u", static_cast<unsigned>(entry->builtin_id));
+    if (!entry->installed_id.empty()) {
+        for (const auto& item : s_home_installed) {
+            if (item.app_id == entry->installed_id) {
+                AppStoreScreen::Launch(item);
+                break;
+            }
+        }
+    } else if (entry->create != nullptr) {
+        ScreenNavigateTo(entry->create);
+    } else {
+        UiOpenApp(entry->builtin_id);
+    }
+}
+
+void Home_OnAppClicked(lv_event_t* e) try {
+    lv_obj_t* obj = static_cast<lv_obj_t*>(lv_event_get_target(e));
+    const AppEntry* entry = nullptr;
+    while (obj != nullptr) {
+        entry = static_cast<const AppEntry*>(lv_obj_get_user_data(obj));
+        if (entry != nullptr) {
+            break;
+        }
+        obj = lv_obj_get_parent(obj);
+    }
+    if (entry == nullptr) {
+        entry = static_cast<const AppEntry*>(lv_event_get_user_data(e));
+    }
+    if (entry == nullptr || (entry->create == nullptr && entry->installed_id.empty() && entry->builtin_id == UiAppId::None)) {
+        return;
+    }
+    // 事件回调里删当前屏不安全，延后一拍再切（与返回键一致）
+    auto* launch = new (std::nothrow) AppEntry(*entry);
+    if (!launch || lv_async_call(Home_LaunchAppAsync, launch) != LV_RESULT_OK) {
+        delete launch;
+        ESP_LOGE(TAG, "operation=launch stage=queue result=no_memory");
+    }
+} catch (const std::bad_alloc&) {
+    ESP_LOGE(TAG, "operation=launch stage=copy_entry result=no_memory");
+}
+
+lv_obj_t* Home_CreateAppCell(lv_obj_t* parent, const AppEntry& entry, int card_style) {
+    // 整卡为唯一点击热区；样式来自设置→主题（NVS）。
+    lv_obj_t* cell = lv_obj_create(parent);
+    lv_obj_remove_style_all(cell);
+    lv_obj_update_layout(parent);
+    const int card_h =
+        std::max<int>(1, (lv_obj_get_content_height(parent) - (HOME_APPS_VISIBLE_ROWS - 1) * HOME_APP_CARD_GAP_ROW) /
+                             HOME_APPS_VISIBLE_ROWS);
+    lv_obj_set_size(cell, HomeAppCardWidth(), card_h);
+    lv_obj_set_style_pad_all(cell, 0, 0);
+    Home_ApplyCardStyle(cell, card_style);
+    lv_obj_set_style_radius(cell, kCardRadius, 0);
+    // 子控件无需圆角裁剪，避免名称上下部分分别走黑白直绘与 ARGB 混合。
+    lv_obj_set_style_layout(cell, LV_LAYOUT_NONE, 0);
+    lv_obj_clear_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(cell, LV_OBJ_FLAG_CLICKABLE);
+    HapticAttachClick(cell);
+    lv_obj_set_user_data(cell, const_cast<AppEntry*>(&entry));
+    lv_obj_add_event_cb(cell, Home_OnAppClicked, LV_EVENT_CLICKED, const_cast<AppEntry*>(&entry));
+    lv_obj_t* icon = lv_image_create(cell);
+    const int icon_edge = HomeAppIconEdge(card_h, UiFont()->line_height);
+    Home_SetAppIcon(icon, entry, icon_edge);
+    lv_obj_set_style_image_recolor(icon, UiColorForeground(), 0);
+    lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, 0);
+    lv_obj_align(icon, LV_ALIGN_TOP_MID, 0, HOME_APP_CARD_ICON_PAD_TOP);
+
+    lv_obj_t* name = lv_label_create(cell);
+    lv_label_set_text(name, Home_AppLabel(entry));
+    ScreenFitLabel(name, HomeAppCardWidth() - UiSx(12),
+                   card_h - icon_edge - HOME_APP_CARD_ICON_PAD_TOP - HOME_APP_CARD_NAME_PAD_BOT - UiSy(6));
+    lv_obj_add_event_cb(name, Home_OnAppNameDraw, LV_EVENT_DRAW_MAIN_END, nullptr);
+    lv_obj_set_style_text_color(name, UiColorForeground(), 0);
+    lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(name, LV_ALIGN_BOTTOM_MID, 0, -HOME_APP_CARD_NAME_PAD_BOT);
+    lv_obj_clear_flag(name, LV_OBJ_FLAG_CLICKABLE);
+
+    return cell;
+}
+
+static int s_card_style = -1; // 首次加载前尚无缓存
+static std::mutex s_card_style_persist_mutex;  // 保护保存快照与任务归属
+static int s_pending_card_style = -1;          // 最新待保存的卡片样式
+static bool s_card_style_writer = false;       // 单一内部 RAM 写入任务
+
+static void PersistCardStyleTask(void*) {
+    unsigned failures = 0;
+    for (;;) {
+        int style;
+        {
+            std::lock_guard<std::mutex> lock(s_card_style_persist_mutex);
+            style = s_pending_card_style;
+        }
+        bool saved = false;
+        try {
+            Settings settings("display", true);
+            const bool written = settings.SetInt("card_style", style);
+            saved = settings.Commit() && written;
+        } catch (const std::bad_alloc&) {
+            ESP_LOGE(TAG, "operation=save_card_style stage=allocate result=no_memory");
+        }
+        {
+            std::lock_guard<std::mutex> lock(s_card_style_persist_mutex);
+            if (style != s_pending_card_style) {
+                failures = 0;
+                continue;
+            }
+            if (saved) {
+                s_pending_card_style = -1;
+            }
+            if (saved || ++failures >= 3) {
+                s_card_style_writer = false;
+                break;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(250 * failures));
+    }
+}
+
+int HomeScreen::LoadCardStyle() {
+    if (s_card_style < 0) {
+        Settings settings("display", false);
+        const int style = settings.GetInt("card_style", BOARD_HOME_STYLE_DEFAULT);
+        // 共享配置可能来自其他板型，回退时仅更新本机缓存。
+        s_card_style = HomeStyleSupported(style) ? style : BOARD_HOME_STYLE_DEFAULT;
+        UiThemeSetReading(s_card_style == kHomeStyleReading);
+    }
+    return s_card_style;
+}
+
+void HomeScreen::SaveCardStyle(int style) {
+    if (!HomeStyleSupported(style)) {
+        return;
+    }
+    s_card_style = style;
+    const bool reading = style == kHomeStyleReading;
+    if (UiThemeIsReading() != reading) {
+        UiThemeSetReading(reading);
+        Home_page = 0;
+        Home_RefreshInstalledApps(std::move(s_home_installed));
+    }
+    std::lock_guard<std::mutex> lock(s_card_style_persist_mutex);
+    s_pending_card_style = style;
+    if (s_card_style_writer) {
+        return;
+    }
+    s_card_style_writer = true;
+    if (!TaskExecutor::Schedule([] { PersistCardStyleTask(nullptr); }, TaskDomain::Storage)) {
+        s_card_style_writer = false;
+        ESP_LOGE(TAG, "operation=save_card_style stage=create_task result=no_memory; RAM retained");
+    }
+}
+
+static lv_obj_t* CreateHomeScreen(bool apps) {
+    HomePixel_Stop();
+    const int card_style = HomeScreen::LoadCardStyle();
+    if (kApps.empty() || (s_home_loaded_change_count &&
+                         s_home_loaded_change_count != AppStoreInstalledAppsChangeCount())) {
+        Home_RefreshInstalledApps({});
+        s_home_loaded_change_count = 0;
+    }
+    lv_obj_t* scr = lv_obj_create(nullptr);
+    Home_scr = scr;
+    // 阅读首页也提前扫描，进「我的应用」时列表通常已就绪
+    Home_StartInstalledAppsTimer(scr);
+    lv_obj_set_style_bg_color(scr, UiColorBackground(), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_font(scr, UiFont(), 0);
+    lv_obj_set_style_text_color(scr, UiColorForeground(), 0);
+
+    // 与其它 App 共用 ScreenCreateStatusBar 高度，勿再强制 HOME 专用高度（图标会相对上移）
+    EpdStatusBar status = ScreenCreateStatusBar(scr);
+
+    Home_slash_layout = (card_style == kHomeStyleSlash);
+    const int pages = Home_PageCount();
+    if (Home_page >= pages || Home_page < 0) {
+        Home_page = 0;
+    }
+    ESP_LOGI(TAG, "layout apps=%d pages=%d style=%d", kTotalApps, pages, card_style);
+
+    if (UiThemeIsReading() || card_style == kHomeStylePixel) {
+        HomeHero_Teardown();
+        Home_apps = nullptr;
+        Home_page_lbl = nullptr;
+        if (!UiThemeIsReading()) {
+            HomePixel_Build(scr, status.height);
+            Home_CreatePageIndicator(scr);
+        } else if (apps) {
+            HomeReadingBuildApps(scr, status.height);
+            ReadingCreateNavigation(scr, ReadingTab::Apps);
+            Home_CreatePageIndicator(scr);
+        } else {
+            HomeReadingBuild(scr);
+            ReadingCreateNavigation(scr, ReadingTab::Home);
+        }
+        lv_obj_add_event_cb(scr, Home_OnHomeDeleted, LV_EVENT_DELETE, nullptr);
+        ScreenSetIsHome(!apps);
+        VkKey_AttachScreen(scr, apps ? "reading_apps" : kScreenId,
+                           VkKeyScreenDesc{apps ? HomeScreen::CreateApps : HomeScreen::Create,
+                                           Home_OnVkKey, nullptr, Home_OnBootLongPress, nullptr, nullptr,
+                                           Home_OnVkKeyLongPress, nullptr, Home_OnPageKey});
+        return scr;
+    }
+
+    if (Home_slash_layout) {
+        auto* hero = HomeHero_MountSlash(scr, status.height);
+        HomeHero_Start();
+
+        // 保持三行卡片占内容区约一半，空间不足时再按时钟实际底边收缩。
+        lv_obj_update_layout(hero);
+        const int hero_bottom = lv_obj_get_y(hero) + lv_obj_get_height(hero);
+        const int available = std::max<int>(1, LV_VER_RES - HOME_SLASH_BOTTOM_PAD - hero_bottom - UiSy(12));
+        Home_slash_apps_h = std::min<int>((LV_VER_RES - status.height) / 2, available);
+        Home_apps = lv_obj_create(scr);
+        lv_obj_remove_style_all(Home_apps);
+        lv_obj_set_size(Home_apps, LV_HOR_RES, Home_slash_apps_h);
+        lv_obj_align(Home_apps, LV_ALIGN_BOTTOM_MID, 0, -HOME_SLASH_BOTTOM_PAD);
+        lv_obj_set_style_bg_color(Home_apps, UiColorBackground(), 0);
+        lv_obj_set_style_bg_opa(Home_apps, LV_OPA_COVER, 0);
+        lv_obj_set_flex_flow(Home_apps, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(Home_apps, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+        lv_obj_set_style_pad_row(Home_apps, HOME_SLASH_ROW_GAP, 0);
+        lv_obj_add_flag(Home_apps, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+        lv_obj_clear_flag(Home_apps, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_clear_flag(Home_apps, LV_OBJ_FLAG_CLICKABLE);
+
+        Home_CreatePageIndicator(scr);
+        Home_FillAppsPage();
+
+        lv_obj_add_event_cb(scr, Home_OnHomeDeleted, LV_EVENT_DELETE, nullptr);
+        ScreenSetIsHome(true);
+        VkKey_AttachScreen(scr, kScreenId,
+                           VkKeyScreenDesc{HomeScreen::Create, Home_OnVkKey, nullptr, Home_OnBootLongPress, nullptr, nullptr,
+                                           Home_OnVkKeyLongPress, nullptr, Home_OnPageKey});
+        return scr;
+    }
+
+    HomeHero_Teardown();
+    Home_apps = nullptr;
+    Home_page_lbl = nullptr;
+
+    CustomHomeCallbacks cbs;
+    cbs.on_continue_reading = []() { lv_async_call([](void*) { UiOpenApp(UiAppId::Book); }, nullptr); };
+    cbs.on_nav_settings     = []() { lv_async_call([](void*) { UiOpenApp(UiAppId::Settings); }, nullptr); };
+    cbs.on_nav_ai           = []() { lv_async_call([](void*) { ConversationPresentation::RequestOpen(); }, nullptr); };
+    cbs.on_nav_reader       = []() { lv_async_call([](void*) { UiOpenApp(UiAppId::Book); }, nullptr); };
+    cbs.on_nav_wallpaper    = []() { lv_async_call([](void*) { UiOpenApp(UiAppId::Wallpaper); }, nullptr); };
+    cbs.on_nav_transfer     = []() { lv_async_call([](void*) { UiOpenApp(UiAppId::Cloud); }, nullptr); };
+
+    s_custom_home = std::make_unique<CustomHomeScreen>();
+    s_custom_home->Create(scr, status.height, cbs);
+    lv_obj_add_event_cb(scr, Home_OnHomeDeleted, LV_EVENT_DELETE, nullptr);
+    ScreenSetIsHome(true);
+    VkKey_AttachScreen(scr, kScreenId,
+                       VkKeyScreenDesc{HomeScreen::Create, Home_OnVkKey, nullptr, Home_OnBootLongPress, nullptr, nullptr,
+                                       Home_OnVkKeyLongPress, nullptr, Home_OnPageKey});
+    return scr;
+}
+
+lv_obj_t* HomeScreen::Create() {
+    return CreateHomeScreen(false);
+}
+
+lv_obj_t* HomeScreen::CreateApps() {
+    return CreateHomeScreen(true);
+}
+
+cpp
+#include "ui/home/custom_home_screen.h"
+#include <cstdio>
+#include <ctime>
+#include <vector>
+#include "ui/common/drawing/font/ui_fonts.h"
+#include "ui/common/drawing/ui_theme.h"
+#include "ui/common/runtime/haptic_feedback.h"
+
+namespace {
+const std::vector<DailyVocabSnapshot> kBuiltinVocabList = {
+    {"while", "/wail/", "n. 當...的時候", "He was here for a little while.", "他在這裡待了一會兒。"},
+    {"ephemeral", "/ɪˈfem.ər.əl/", "adj. 短暫的；朝生暮死的", "Fame in the digital age is often ephemeral.", "數位時代的名聲往往是短暫的。"},
+    {"serendipity", "/ˌser.ənˈdɪp.ə.ti/", "n. 意外發現珍奇事物的運氣", "Finding this quiet bookstore was pure serendipity.", "發現這間安靜的書店純屬意外的驚喜。"},
+    {"resilient", "/rɪˈzɪl.jənt/", "adj. 有韌性的；能迅速恢復的", "Children are often more resilient than adults think.", "孩子的適應力往往比大人想像的還要強。"}
+};
+} // namespace
+
+CustomHomeScreen::CustomHomeScreen() {}
+CustomHomeScreen::~CustomHomeScreen() {}
+
+lv_obj_t* CustomHomeScreen::Create(lv_obj_t* parent, int status_bar_h, const CustomHomeCallbacks& callbacks) {
+    callbacks_ = callbacks;
+    root_ = lv_obj_create(parent);
+    lv_obj_remove_style_all(root_);
+    lv_obj_set_size(root_, LV_HOR_RES, LV_VER_RES - status_bar_h);
+    lv_obj_set_pos(root_, 0, status_bar_h);
+    lv_obj_set_style_bg_color(root_, UiColorBackground(), 0);
+    lv_obj_set_style_bg_opa(root_, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_font(root_, UiFont(), 0);
+    lv_obj_set_style_text_color(root_, UiColorForeground(), 0);
+    lv_obj_clear_flag(root_, LV_OBJ_FLAG_SCROLLABLE);
+
+    BuildTopHeroSection(root_, 12);
+    BuildReadingSection(root_, 286);
+    BuildVocabSection(root_, 588);
+    BuildBottomNavBar(root_);
+
+    // 同步目前系統時間
+    time_t now = time(nullptr);
+    struct tm tm_info;
+    if (localtime_r(&now, &tm_info) && tm_info.tm_year > 100) {
+        const char* wdays[] = {"週日", "週一", "週二", "週三", "週四", "週五", "週六"};
+        char t_buf[16];
+        char d_buf[32];
+        snprintf(t_buf, sizeof(t_buf), "%02d:%02d", tm_info.tm_hour, tm_info.tm_min);
+        snprintf(d_buf, sizeof(d_buf), "%02d/%02d %s", tm_info.tm_mon + 1, tm_info.tm_mday, wdays[tm_info.tm_wday]);
+        UpdateClock(t_buf, d_buf);
+    }
+
+    LoadVocabByIndex(0);
+    return root_;
+}
+
+lv_obj_t* CustomHomeScreen::CreateEinkCard(lv_obj_t* parent, int32_t w, int32_t h, int32_t radius) {
+    lv_obj_t* card = lv_obj_create(parent);
+    lv_obj_remove_style_all(card);
+    lv_obj_set_size(card, w, h);
+    lv_obj_set_style_bg_color(card, UiColorBackground(), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(card, UiColorForeground(), 0);
+    lv_obj_set_style_border_width(card, 3, 0);
+    lv_obj_set_style_border_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(card, radius, 0);
+    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    return card;
+}
+
+lv_obj_t* CustomHomeScreen::CreatePillButton(lv_obj_t* parent, const char* text, std::function<void()>* cb_ptr) {
+    lv_obj_t* btn = lv_obj_create(parent);
+    lv_obj_remove_style_all(btn);
+    lv_obj_set_size(btn, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(btn, UiColorBackground(), 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(btn, UiColorForeground(), 0);
+    lv_obj_set_style_border_width(btn, 2, 0);
+    lv_obj_set_style_border_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_hor(btn, 16, 0);
+    lv_obj_set_style_pad_ver(btn, 6, 0);
+    lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+    HapticAttachClick(btn);
+
+    lv_obj_t* lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, text);
+    lv_obj_set_style_text_font(lbl, UiFont(UiFontRole::Caption), 0);
+    lv_obj_set_style_text_color(lbl, UiColorForeground(), 0);
+    lv_obj_center(lbl);
+
+    if (cb_ptr) {
+        lv_obj_add_event_cb(btn, [](lv_event_t* e) {
+            auto* fn = static_cast<std::function<void()>*>(lv_event_get_user_data(e));
+            if (fn && *fn) (*fn)();
+        }, LV_EVENT_CLICKED, cb_ptr);
+    }
+    return btn;
+}
+
+void CustomHomeScreen::BuildTopHeroSection(lv_obj_t* parent, int top_y) {
+    lv_obj_t* time_card = CreateEinkCard(parent, 320, 258, 18);
+    lv_obj_set_pos(time_card, 16, top_y);
+
+    label_big_time_ = lv_label_create(time_card);
+    lv_label_set_text(label_big_time_, "14:45");
+    lv_obj_set_style_text_font(label_big_time_, UiFont(UiFontRole::LargeEmphasis), 0);
+    lv_obj_set_style_text_color(label_big_time_, UiColorForeground(), 0);
+    lv_obj_align(label_big_time_, LV_ALIGN_CENTER, 0, -24);
+
+    label_date_week_ = lv_label_create(time_card);
+    lv_label_set_text(label_date_week_, "12/04 週五");
+    lv_obj_set_style_text_font(label_date_week_, UiFont(UiFontRole::Title), 0);
+    lv_obj_set_style_text_color(label_date_week_, UiColorForeground(), 0);
+    lv_obj_align(label_date_week_, LV_ALIGN_CENTER, 0, 42);
+
+    const char* grid_names[4] = {"閒置", "閒置", "電台", "音樂"};
+    std::function<void()>* grid_cbs[4] = {nullptr, nullptr, &callbacks_.on_open_radio, &callbacks_.on_open_music};
+
+    for (int i = 0; i < 4; ++i) {
+        lv_obj_t* box = CreateEinkCard(parent, 152, 122, 16);
+        lv_obj_set_pos(box, 352 + (i % 2) * 160, top_y + (i / 2) * 136);
+        lv_obj_t* lbl = lv_label_create(box);
+        lv_label_set_text(lbl, grid_names[i]);
+        lv_obj_set_style_text_color(lbl, UiColorForeground(), 0);
+        lv_obj_align(lbl, LV_ALIGN_BOTTOM_MID, 0, -14);
+
+        if (grid_cbs[i]) {
+            lv_obj_add_flag(box, LV_OBJ_FLAG_CLICKABLE);
+            HapticAttachClick(box);
+            lv_obj_add_event_cb(box, [](lv_event_t* e) {
+                auto* fn = static_cast<std::function<void()>*>(lv_event_get_user_data(e));
+                if (fn && *fn) (*fn)();
+            }, LV_EVENT_CLICKED, grid_cbs[i]);
+        }
+    }
+}
+
+void CustomHomeScreen::BuildReadingSection(lv_obj_t* parent, int top_y) {
+    lv_obj_t* card = CreateEinkCard(parent, 648, 284, 18);
+    lv_obj_set_pos(card, 16, top_y);
+
+    lv_obj_t* header = lv_label_create(card);
+    lv_label_set_text(header, "目前閱讀進度");
+    lv_obj_set_style_text_font(header, UiFont(UiFontRole::TitleEmphasis), 0);
+    lv_obj_set_style_text_color(header, UiColorForeground(), 0);
+    lv_obj_set_pos(header, 18, 16);
+
+    lv_obj_t* btn_cont = CreatePillButton(card, "繼續閱讀>", &callbacks_.on_continue_reading);
+    lv_obj_align(btn_cont, LV_ALIGN_TOP_RIGHT, -16, 12);
+
+    img_book_cover_ = lv_obj_create(card);
+    lv_obj_remove_style_all(img_book_cover_);
+    lv_obj_set_size(img_book_cover_, 126, 176);
+    lv_obj_set_pos(img_book_cover_, 18, 76);
+    lv_obj_set_style_border_color(img_book_cover_, UiColorForeground(), 0);
+    lv_obj_set_style_border_width(img_book_cover_, 2, 0);
+    lv_obj_set_style_border_opa(img_book_cover_, LV_OPA_COVER, 0);
+
+    label_book_title_ = lv_label_create(card);
+    lv_label_set_text(label_book_title_, "贅婿1195");
+    lv_obj_set_style_text_font(label_book_title_, UiFont(UiFontRole::LargeEmphasis), 0);
+    lv_obj_set_style_text_color(label_book_title_, UiColorForeground(), 0);
+    lv_obj_set_pos(label_book_title_, 166, 78);
+
+    label_chapter_ = lv_label_create(card);
+    lv_label_set_text(label_chapter_, "憤怒的香蕉");
+    lv_obj_set_style_text_color(label_chapter_, UiColorForeground(), 0);
+    lv_obj_set_pos(label_chapter_, 166, 126);
+
+    bar_reading_ = lv_bar_create(card);
+    lv_obj_set_size(bar_reading_, 360, 16);
+    lv_obj_set_pos(bar_reading_, 166, 182);
+    lv_obj_set_style_border_color(bar_reading_, UiColorForeground(), 0);
+    lv_obj_set_style_border_width(bar_reading_, 2, 0);
+    lv_obj_set_style_bg_color(bar_reading_, UiColorBackground(), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(bar_reading_, UiColorForeground(), LV_PART_INDICATOR);
+    lv_bar_set_value(bar_reading_, 14, LV_ANIM_OFF);
+
+    label_percent_ = lv_label_create(card);
+    lv_label_set_text(label_percent_, "14%");
+    lv_obj_set_style_text_font(label_percent_, UiFont(UiFontRole::TitleEmphasis), 0);
+    lv_obj_set_style_text_color(label_percent_, UiColorForeground(), 0);
+    lv_obj_set_pos(label_percent_, 540, 175);
+
+    label_reading_stats_ = lv_label_create(card);
+    lv_label_set_text(label_reading_stats_, "已讀14%，累計閱讀362分鐘");
+    lv_obj_set_style_text_color(label_reading_stats_, UiColorForeground(), 0);
+    lv_obj_set_pos(label_reading_stats_, 166, 222);
+}
+
+void CustomHomeScreen::BuildVocabSection(lv_obj_t* parent, int top_y) {
+    lv_obj_t* card = CreateEinkCard(parent, 648, 396, 18);
+    lv_obj_set_pos(card, 16, top_y);
+
+    lv_obj_t* header = lv_label_create(card);
+    lv_label_set_text(header, "★ 每日單字");
+    lv_obj_set_style_text_font(header, UiFont(UiFontRole::TitleEmphasis), 0);
+    lv_obj_set_style_text_color(header, UiColorForeground(), 0);
+    lv_obj_set_pos(header, 18, 18);
+
+    lv_obj_t* btn_say = CreatePillButton(card, "發音", &callbacks_.on_vocab_pronounce);
+    lv_obj_set_pos(btn_say, 225, 12);
+
+    // 綁定上一個、下一個單字切換
+    lv_obj_t* btn_prev = CreatePillButton(card, "上一個", nullptr);
+    lv_obj_set_pos(btn_prev, 345, 12);
+    lv_obj_add_event_cb(btn_prev, [](lv_event_t* e) {
+        auto* self = static_cast<CustomHomeScreen*>(lv_event_get_user_data(e));
+        if (self) self->LoadVocabByIndex(self->vocab_index_ - 1);
+    }, LV_EVENT_CLICKED, this);
+
+    lv_obj_t* btn_next = CreatePillButton(card, "下一個", nullptr);
+    lv_obj_set_pos(btn_next, 488, 12);
+    lv_obj_add_event_cb(btn_next, [](lv_event_t* e) {
+        auto* self = static_cast<CustomHomeScreen*>(lv_event_get_user_data(e));
+        if (self) self->LoadVocabByIndex(self->vocab_index_ + 1);
+    }, LV_EVENT_CLICKED, this);
+
+    label_vocab_word_ = lv_label_create(card);
+    lv_obj_set_style_text_font(label_vocab_word_, UiFont(UiFontRole::LargeEmphasis), 0);
+    lv_obj_set_style_text_color(label_vocab_word_, UiColorForeground(), 0);
+    lv_obj_set_pos(label_vocab_word_, 22, 92);
+
+    label_vocab_def_ = lv_label_create(card);
+    lv_obj_set_style_text_font(label_vocab_def_, UiFont(UiFontRole::TitleEmphasis), 0);
+    lv_obj_set_style_text_color(label_vocab_def_, UiColorForeground(), 0);
+    lv_obj_set_pos(label_vocab_def_, 22, 160);
+
+    // 英文例句反白標籤
+    lv_obj_t* tag_en = lv_obj_create(card);
+    lv_obj_remove_style_all(tag_en);
+    lv_obj_set_size(tag_en, 68, 36);
+    lv_obj_set_pos(tag_en, 22, 236);
+    lv_obj_set_style_bg_color(tag_en, UiColorForeground(), 0);
+    lv_obj_set_style_bg_opa(tag_en, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(tag_en, 6, 0);
+    lv_obj_t* lbl_tag_en = lv_label_create(tag_en);
+    lv_label_set_text(lbl_tag_en, "英文");
+    lv_obj_set_style_text_font(lbl_tag_en, UiFont(UiFontRole::Caption), 0);
+    lv_obj_set_style_text_color(lbl_tag_en, UiColorBackground(), 0);
+    lv_obj_center(lbl_tag_en);
+
+    label_example_en_ = lv_label_create(card);
+    lv_obj_set_width(label_example_en_, 520);
+    lv_label_set_long_mode(label_example_en_, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_color(label_example_en_, UiColorForeground(), 0);
+    lv_obj_set_pos(label_example_en_, 102, 238);
+
+    // 中文例句反白標籤
+    lv_obj_t* tag_zh = lv_obj_create(card);
+    lv_obj_remove_style_all(tag_zh);
+    lv_obj_set_size(tag_zh, 68, 36);
+    lv_obj_set_pos(tag_zh, 22, 310);
+    lv_obj_set_style_bg_color(tag_zh, UiColorForeground(), 0);
+    lv_obj_set_style_bg_opa(tag_zh, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(tag_zh, 6, 0);
+    lv_obj_t* lbl_tag_zh = lv_label_create(tag_zh);
+    lv_label_set_text(lbl_tag_zh, "中文");
+    lv_obj_set_style_text_font(lbl_tag_zh, UiFont(UiFontRole::Caption), 0);
+    lv_obj_set_style_text_color(lbl_tag_zh, UiColorBackground(), 0);
+    lv_obj_center(lbl_tag_zh);
+
+    label_example_zh_ = lv_label_create(card);
+    lv_obj_set_width(label_example_zh_, 520);
+    lv_label_set_long_mode(label_example_zh_, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_color(label_example_zh_, UiColorForeground(), 0);
+    lv_obj_set_pos(label_example_zh_, 102, 312);
+}
+
+void CustomHomeScreen::BuildBottomNavBar(lv_obj_t* parent) {
+    const char* nav_names[5] = {"設定", "小智AI", "閱讀", "壁紙", "傳檔"};
+    std::function<void()>* nav_cbs[5] = {
+        &callbacks_.on_nav_settings,
+        &callbacks_.on_nav_ai,
+        &callbacks_.on_nav_reader,
+        &callbacks_.on_nav_wallpaper,
+        &callbacks_.on_nav_transfer
+    };
+
+    for (int i = 0; i < 5; ++i) {
+        lv_obj_t* btn = CreateEinkCard(parent, 120, 128, 16);
+        lv_obj_align(btn, LV_ALIGN_BOTTOM_LEFT, 16 + i * 132, -16);
+        lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+        HapticAttachClick(btn);
+
+        lv_obj_t* lbl = lv_label_create(btn);
+        lv_label_set_text(lbl, nav_names[i]);
+        lv_obj_set_style_text_color(lbl, UiColorForeground(), 0);
+        lv_obj_align(lbl, LV_ALIGN_BOTTOM_MID, 0, -14);
+
+        lv_obj_add_event_cb(btn, [](lv_event_t* e) {
+            auto* fn = static_cast<std::function<void()>*>(lv_event_get_user_data(e));
+            if (fn && *fn) (*fn)();
+        }, LV_EVENT_CLICKED, nav_cbs[i]);
+    }
+}
+
+void CustomHomeScreen::LoadVocabByIndex(int index) {
+    const int count = static_cast<int>(kBuiltinVocabList.size());
+    vocab_index_ = (index % count + count) % count;
+    UpdateDailyVocab(kBuiltinVocabList[vocab_index_]);
+}
+
+void CustomHomeScreen::UpdateClock(const std::string& time_str, const std::string& date_weekday_str) {
+    if (label_big_time_) lv_label_set_text(label_big_time_, time_str.c_str());
+    if (label_date_week_) lv_label_set_text(label_date_week_, date_weekday_str.c_str());
+}
+
+void CustomHomeScreen::UpdateReadingProgress(const ReadingProgressSnapshot& snapshot) {
+    char buf[64];
+    if (label_book_title_) lv_label_set_text(label_book_title_, snapshot.book_title.c_str());
+    if (label_chapter_) lv_label_set_text(label_chapter_, snapshot.chapter_name.c_str());
+    if (bar_reading_) lv_bar_set_value(bar_reading_, snapshot.progress_percent, LV_ANIM_OFF);
+    snprintf(buf, sizeof(buf), "%u%%", snapshot.progress_percent);
+    if (label_percent_) lv_label_set_text(label_percent_, buf);
+    snprintf(buf, sizeof(buf), "已讀%u%%，累計閱讀%u分鐘", snapshot.progress_percent, snapshot.total_minutes);
+    if (label_reading_stats_) lv_label_set_text(label_reading_stats_, buf);
+}
+
+void CustomHomeScreen::UpdateDailyVocab(const DailyVocabSnapshot& snapshot) {
+    std::string title = snapshot.word + "  " + snapshot.phonetic;
+    if (label_vocab_word_) lv_label_set_text(label_vocab_word_, title.c_str());
+    if (label_vocab_def_) lv_label_set_text(label_vocab_def_, snapshot.definition.c_str());
+    if (label_example_en_) lv_label_set_text(label_example_en_, snapshot.example_en.c_str());
+    if (label_example_zh_) lv_label_set_text(label_example_zh_, snapshot.example_zh.c_str());
+}
+cpp
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include "lvgl.h"
+
+struct ReadingProgressSnapshot {
+    std::string book_title;
+    std::string chapter_name;
+    uint8_t progress_percent = 0;
+    uint32_t total_minutes = 0;
+    const void* cover_img_src = nullptr;
+};
+
+struct DailyVocabSnapshot {
+    std::string word;
+    std::string phonetic;
+    std::string definition;
+    std::string example_en;
+    std::string example_zh;
+};
+
+struct CustomHomeCallbacks {
+    std::function<void()> on_open_radio;
+    std::function<void()> on_open_music;
+    std::function<void()> on_continue_reading;
+    std::function<void()> on_vocab_pronounce;
+    std::function<void()> on_vocab_prev;
+    std::function<void()> on_vocab_next;
+    std::function<void()> on_nav_settings;
+    std::function<void()> on_nav_ai;
+    std::function<void()> on_nav_reader;
+    std::function<void()> on_nav_wallpaper;
+    std::function<void()> on_nav_transfer;
+};
+
+class CustomHomeScreen {
+public:
+    CustomHomeScreen();
+    ~CustomHomeScreen();
+
+    lv_obj_t* Create(lv_obj_t* parent, int status_bar_h, const CustomHomeCallbacks& callbacks);
+
+    void UpdateClock(const std::string& time_str, const std::string& date_weekday_str);
+    void UpdateReadingProgress(const ReadingProgressSnapshot& snapshot);
+    void UpdateDailyVocab(const DailyVocabSnapshot& snapshot);
+
+    lv_obj_t* root() const { return root_; }
+
+private:
+    void BuildTopHeroSection(lv_obj_t* parent, int top_y);
+    void BuildReadingSection(lv_obj_t* parent, int top_y);
+    void BuildVocabSection(lv_obj_t* parent, int top_y);
+    void BuildBottomNavBar(lv_obj_t* parent);
+
+    lv_obj_t* CreateEinkCard(lv_obj_t* parent, int32_t w, int32_t h, int32_t radius = 16);
+    lv_obj_t* CreatePillButton(lv_obj_t* parent, const char* text, std::function<void()>* cb_ptr);
+
+    CustomHomeCallbacks callbacks_;
+    lv_obj_t* root_ = nullptr;
+
+    lv_obj_t* label_big_time_ = nullptr;
+    lv_obj_t* label_date_week_ = nullptr;
+
+    lv_obj_t* img_book_cover_ = nullptr;
+    lv_obj_t* label_book_title_ = nullptr;
+    lv_obj_t* label_chapter_ = nullptr;
+    lv_obj_t* bar_reading_ = nullptr;
+    lv_obj_t* label_percent_ = nullptr;
+    lv_obj_t* label_reading_stats_ = nullptr;
+
+    lv_obj_t* label_vocab_word_ = nullptr;
+    lv_obj_t* label_vocab_def_ = nullptr;
+    lv_obj_t* label_example_en_ = nullptr;
+    lv_obj_t* label_example_zh_ = nullptr;
+
+    // 內建預設單字庫，支援「上一個 / 下一個」即時切換練習
+    int vocab_index_ = 0;
+    void LoadVocabByIndex(int index);
+};
