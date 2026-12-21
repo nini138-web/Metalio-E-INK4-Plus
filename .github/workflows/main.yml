@@ -19,6 +19,8 @@ jobs:
           '
           perl -0777 -i -pe 's/(lcd_ll_\w+\s*\(\s*)lcd\.hal\.dev/${1}&LCD_CAM/g' main/boards/common/display/epdiy/output_lcd/lcd_driver.c
           sed -i '/^cpp\r\?$/d' main/ui/home/custom_home_screen.cc main/ui/home/custom_home_screen.h main/ui/home/home_screen.cc
+          sed -i 's/LV_SYMBOL_APPS/LV_SYMBOL_LIST/g' main/ui/home/custom_home_screen.cc
+          sed -i 's/lv_obj_set_long_mode/lv_label_set_long_mode/g' main/ui/home/custom_home_screen.cc
       - name: Build 470 Firmware
         run: |
           . $IDF_PATH/export.sh
