@@ -13,7 +13,7 @@ jobs:
           p = "components/78__uart-uhci/src/uart_uhci.cc"
           s = open(p).read()
           old = "gdma_get_alignment_constraints(rx_dma_chan_, &rx_int_mem_align_, &rx_ext_mem_align_);"
-          new = "gdma_channel_alignment_info_t info{}; gdma_get_channel_alignment_constraints(rx_dma_chan_, &info); rx_int_mem_align_ = info.int_mem_alignment; rx_ext_mem_align_ = info.ext_mem_alignment;"
+          new = "gdma_channel_alignment_info_t info{}; gdma_get_channel_alignment_constraints(rx_dma_chan_, &info); rx_int_mem_align_ = info.int_mem_alignment; rx_ext_mem_align_ = info.int_mem_alignment;"
           assert old in s, "Target line not found!"
           open(p, "w").write(s.replace(old, new))
           '
