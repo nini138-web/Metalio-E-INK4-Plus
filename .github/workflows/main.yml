@@ -6,7 +6,7 @@ jobs:
     container: espressif/idf:release-v6.1
     steps:
       - uses: actions/checkout@v4
-      - name: Apply IDF v6.1 Patches
+      - name: Apply Safe IDF v6.1 Patches
         run: |
           for p in patches/*.patch; do [ -f "$p" ] && git apply "$p" || true; done
           python3 -c '
@@ -17,16 +17,15 @@ jobs:
           assert old in s, "Target line not found!"
           open(p, "w").write(s.replace(old, new))
           '
-          perl -0777 -i -pe 's/(lcd_ll_\w+\s*\(\s*)lcd\.hal\.dev/${1}0/g' main/boards/common/display/epdiy/output_lcd/lcd_driver.c
+          perl -0777 -i -pe 's/(lcd_ll_\w+\s*\(\s*)lcd\.hal\.dev/${1}&LCD_CAM/g' main/boards/common/display/epdiy/output_lcd/lcd_driver.c
           sed -i '/^cpp\r\?$/d' main/ui/home/custom_home_screen.cc main/ui/home/custom_home_screen.h main/ui/home/home_screen.cc
-          sed -i 's/%u分鐘/%lu分鐘/g' main/ui/home/custom_home_screen.cc
       - name: Build 470 Firmware
         run: |
           . $IDF_PATH/export.sh
           pip install qoi-conv pillow
           python3 tools/firmware/build_board.py 470 || (cd build/470 && ninja -j 1)
-      - name: Upload Bin
+      - name: Upload App Bin Only
         uses: actions/upload-artifact@v4
         with:
-          name: Metalio-E-Ink4-Plus-Firmware
-          path: build/470/*.bin
+          name: Metalio-E-Ink4-Plus-AppOnly
+          path: build/470/Metalio-E-Ink4-Plus.bin
